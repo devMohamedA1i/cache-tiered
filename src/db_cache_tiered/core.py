@@ -16,55 +16,62 @@ class TieredCache:
         self.conn = sqlite3.connect(str(l2_path), check_same_thread=False)
         self.conn.execute("CREATE TABLE IF NOT EXISTS cache_kv (key TEXT PRIMARY KEY, value TEXT)")
         self.conn.commit()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._inflight = {}
         self.stats = {"l1_hits": 0, "l2_hits": 0, "misses": 0, "loads": 0}
 
     def _l1_get(self, key):
-        if key in self.l1:
-            self.l1.move_to_end(key)
-            return self.l1[key]
-        return None
+        with self._lock:
+            if key in self.l1:
+                self.l1.move_to_end(key)
+                return self.l1[key]
+            return None
 
     def _l1_put(self, key, value):
-        self.l1[key] = value
-        self.l1.move_to_end(key)
-        while len(self.l1) > self.l1_max:
-            self.l1.popitem(last=False)
+        with self._lock:
+            self.l1[key] = value
+            self.l1.move_to_end(key)
+            while len(self.l1) > self.l1_max:
+                self.l1.popitem(last=False)
 
     def _l2_get(self, key):
-        row = self.conn.execute("SELECT value FROM cache_kv WHERE key = ?", (key,)).fetchone()
+        with self._lock:
+            row = self.conn.execute("SELECT value FROM cache_kv WHERE key = ?", (key,)).fetchone()
         return json.loads(row[0]) if row else None
 
     def _l2_put(self, key, value):
-        with self.conn:
-            self.conn.execute(
-                "INSERT OR REPLACE INTO cache_kv VALUES (?, ?)", (key, json.dumps(value))
-            )
+        payload = json.dumps(value)
+        with self._lock:
+            with self.conn:
+                self.conn.execute("INSERT OR REPLACE INTO cache_kv VALUES (?, ?)", (key, payload))
 
     def get(self, key, default=None):
-        value = self._l1_get(str(key))
-        if value is not None:
-            self.stats["l1_hits"] += 1
-            return value
-        value = self._l2_get(str(key))
-        if value is not None:
-            self.stats["l2_hits"] += 1
-            self._l1_put(str(key), value)
-            return value
-        self.stats["misses"] += 1
-        return default
+        key = str(key)
+        with self._lock:
+            value = self._l1_get(key)
+            if value is not None:
+                self.stats["l1_hits"] += 1
+                return value
+            value = self._l2_get(key)
+            if value is not None:
+                self.stats["l2_hits"] += 1
+                self._l1_put(key, value)
+                return value
+            self.stats["misses"] += 1
+            return default
 
     def set(self, key, value):
         key = str(key)
-        self._l1_put(key, value)
-        self._l2_put(key, value)
+        with self._lock:
+            self._l1_put(key, value)
+            self._l2_put(key, value)
 
     def delete(self, key):
         key = str(key)
-        self.l1.pop(key, None)
-        with self.conn:
-            self.conn.execute("DELETE FROM cache_kv WHERE key = ?", (key,))
+        with self._lock:
+            self.l1.pop(key, None)
+            with self.conn:
+                self.conn.execute("DELETE FROM cache_kv WHERE key = ?", (key,))
 
     def get_or_load(self, key, loader):
         """Singleflight: concurrent misses for one key share one loader call."""
@@ -77,9 +84,19 @@ class TieredCache:
                 event, box = self._inflight[key]
                 leader = False
             else:
+                value = self._l1_get(key)
+                if value is not None:
+                    self.stats["l1_hits"] += 1
+                    return value
+                value = self._l2_get(key)
+                if value is not None:
+                    self.stats["l2_hits"] += 1
+                    self._l1_put(key, value)
+                    return value
                 event = threading.Event()
                 box = {}
                 self._inflight[key] = (event, box)
+                self.stats["loads"] += 1
                 leader = True
         if not leader:
             event.wait()
@@ -87,7 +104,6 @@ class TieredCache:
                 raise box["error"]
             return box["value"]
         try:
-            self.stats["loads"] += 1
             value = loader()
             self.set(key, value)
             box["value"] = value
@@ -101,9 +117,11 @@ class TieredCache:
             event.set()
 
     def clear(self):
-        self.l1.clear()
-        with self.conn:
-            self.conn.execute("DELETE FROM cache_kv")
+        with self._lock:
+            self.l1.clear()
+            with self.conn:
+                self.conn.execute("DELETE FROM cache_kv")
 
     def snapshot(self):
-        return {"l1_size": len(self.l1), "l1_max": self.l1_max, "stats": dict(self.stats)}
+        with self._lock:
+            return {"l1_size": len(self.l1), "l1_max": self.l1_max, "stats": dict(self.stats)}
