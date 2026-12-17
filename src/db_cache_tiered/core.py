@@ -41,9 +41,8 @@ class TieredCache:
 
     def _l2_put(self, key, value):
         payload = json.dumps(value)
-        with self._lock:
-            with self.conn:
-                self.conn.execute("INSERT OR REPLACE INTO cache_kv VALUES (?, ?)", (key, payload))
+        with self._lock, self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO cache_kv VALUES (?, ?)", (key, payload))
 
     def get(self, key, default=None):
         key = str(key)
